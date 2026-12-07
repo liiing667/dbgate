@@ -477,13 +477,14 @@
   import ErrorMessageModal from '../modals/ErrorMessageModal.svelte';
   import EditCellDataModal from '../modals/EditCellDataModal.svelte';
   import { getDatabaseInfo, useDatabaseStatus, useSettings } from '../utility/metadataLoaders';
-  import { showSnackbarSuccess } from '../utility/snackbar';
+  import { showSnackbarSuccess, showSnackbarError, showSnackbarInfo } from '../utility/snackbar';
   import { openJsonLinesData } from '../utility/openJsonLinesData';
   import contextMenuActivator from '../utility/contextMenuActivator';
   import InputTextModal from '../modals/InputTextModal.svelte';
   import { _t, _tval } from '../translations';
   import { isProApp } from '../utility/proTools';
   import SaveArchiveModal from '../modals/SaveArchiveModal.svelte';
+  import MergeConflictsModal from '../modals/MergeConflictsModal.svelte';
   import hasPermission from '../utility/hasPermission';
   import macros from '../macro/macros';
   import { trackUsage } from '../utility/usageAnalytics';
@@ -1267,37 +1268,104 @@
       file,
       fileIsReadOnly: true,
       onSave: async folder => {
-        const res = await apiCall('archive/modify-file', {
-          folder,
-          file,
-          mergedRows,
-          mergeKey,
-          mergeMode: 'merge',
-        });
-        if (res) {
-          showSnackbarSuccess(`Merged ${mergedRows.length} rows into ${file} in archive ${folder}`);
-
-          openNewTab(
-            {
-              title: folder,
-              icon: 'img data-deploy',
-              tabComponent: 'DataDeployTab',
-              props: {
-                conid,
-                database,
-              },
-            },
-            {
-              editor: {
-                archiveFolder: folder,
-                conid,
-                database,
-              },
-            }
-          );
-        }
+        await reviewAndCommitArchiveMerge({ folder, file, mergeKey, incomingRows: mergedRows });
       },
     });
+  }
+
+  /**
+   * Review-then-publish archive merge.
+   *
+   * 1. Asks the API to adjudicate the incoming rows against the current archive.
+   * 2. If there are conflicts (duplicate incoming keys, field type changes), opens the review
+   *      modal and waits for the user's resolutions; original data is kept meanwhile.
+   * 3. Commits atomically with the preview fingerprint. If the archive changed in between
+   *      (`stale-archive`), re-runs the adjudication once and asks the user to review again.
+   */
+  async function reviewAndCommitArchiveMerge(
+    { folder, file, mergeKey, incomingRows, resolutions = [] },
+    attempt = 1
+  ) {
+    let preview;
+    preview = await apiCall('archive/merge-preview', {
+      folder,
+      file,
+      mergeKey,
+      incomingRows,
+    });
+    // apiCall does not throw API errors, it resolves to { errorMessage }
+    if (!preview || preview.errorMessage) {
+      showSnackbarError(`Merge preview failed: ${preview?.errorMessage || 'no response from the server'}`);
+      return;
+    }
+
+    let activeResolutions = resolutions;
+    if (preview.hasConflicts) {
+      activeResolutions = await new Promise(resolve => {
+        showModal(MergeConflictsModal, {
+          preview,
+          onConfirm: userResolutions => resolve(userResolutions),
+          onCancel: () => resolve(null),
+        });
+      });
+      if (activeResolutions === null) {
+        showSnackbarInfo(_t('archive.merge.cancelled', { defaultMessage: 'Merge cancelled, the archive was not changed' }));
+        return;
+      }
+    }
+
+    const commitResp = await apiCall('archive/merge-commit', {
+      folder,
+      file,
+      mergeKey,
+      incomingRows,
+      baseFingerprint: preview.baseFingerprint,
+      resolutions: activeResolutions,
+      mergeMode: 'merge',
+    });
+    if (commitResp?.errorMessage) {
+      const message = commitResp.errorMessage;
+      if (message.includes('Archive changed since the merge preview')) {
+        // The archive was modified after our preview: re-adjudicate against the current
+        // content and let the user review the fresh conflicts before publishing.
+        if (attempt >= 3) {
+          showSnackbarError(
+            _t('archive.merge.staleTooMany', {
+              defaultMessage: 'The archive keeps changing, please retry the merge',
+            })
+          );
+          return;
+        }
+        showSnackbarInfo(
+          _t('archive.merge.staleReload', { defaultMessage: 'Archive changed while reviewing, reloading the merge preview' })
+        );
+        await reviewAndCommitArchiveMerge({ folder, file, mergeKey, incomingRows, resolutions: [] }, attempt + 1);
+        return;
+      }
+      showSnackbarError(`Merge commit failed: ${message}`);
+      return;
+    }
+    if (commitResp?.committed) {
+      showSnackbarSuccess(`Merged ${incomingRows.length} rows into ${file} in archive ${folder}`);
+      openNewTab(
+        {
+          title: folder,
+          icon: 'img data-deploy',
+          tabComponent: 'DataDeployTab',
+          props: {
+            conid,
+            database,
+          },
+        },
+        {
+          editor: {
+            archiveFolder: folder,
+            conid,
+            database,
+          },
+        }
+      );
+    }
   }
 
   // export function mirrorWriteEnabled(requireKey) {

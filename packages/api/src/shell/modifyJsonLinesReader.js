@@ -6,6 +6,21 @@ const { getLogger, processJsonDataUpdateCommands, removeTablePairingId } = requi
 const logger = getLogger('modifyJsonLinesReader');
 const stableStringify = require('json-stable-stringify');
 
+// Returns the stable merge key of a row, or null when every key column is missing/null/empty.
+// Empty-key rows can never match an existing row and are always treated as inserts.
+function rowMergeKey(row, mergeKey) {
+  const picked = {};
+  let hasValue = false;
+  for (const column of mergeKey) {
+    const value = row ? row[column] : undefined;
+    if (value !== undefined && value !== null && value !== '') {
+      picked[column] = value;
+      hasValue = true;
+    }
+  }
+  return hasValue ? stableStringify(picked) : null;
+}
+
 class ParseStream extends stream.Transform {
   constructor({ limitRows, changeSet, mergedRows, mergeKey, mergeMode }) {
     super({ objectMode: true });
@@ -16,8 +31,18 @@ class ParseStream extends stream.Transform {
     if (mergeMode == 'merge') {
       if (mergedRows && mergeKey) {
         this.mergedRowsDict = {};
+        // Keys seen more than once in the incoming data. Duplicate incoming keys are ambiguous:
+        // the last row must not silently win, so they are skipped during the merge and reported.
+        this.duplicateIncomingKeys = new Set();
+        const seenIncomingKeys = new Set();
         for (const row of mergedRows) {
-          const key = stableStringify(_.pick(row, mergeKey));
+          const key = rowMergeKey(row, mergeKey);
+          // an empty merge key (all key columns missing/null/empty) can never match anything
+          if (key === null) continue;
+          if (seenIncomingKeys.has(key)) {
+            this.duplicateIncomingKeys.add(key);
+          }
+          seenIncomingKeys.add(key);
           this.mergedRowsDict[key] = row;
         }
       }
@@ -81,8 +106,9 @@ class ParseStream extends stream.Transform {
       }
     } else if (this.mergedRowsArray && this.mergeKey && this.mergeMode) {
       if (this.mergeMode == 'merge') {
-        const key = stableStringify(_.pick(obj, this.mergeKey));
-        if (this.mergedRowsDict[key]) {
+        const key = rowMergeKey(obj, this.mergeKey);
+        // never auto-merge an ambiguous duplicate incoming key; keep the original archive row
+        if (key !== null && !this.duplicateIncomingKeys?.has(key) && this.mergedRowsDict[key]) {
           this.push({ ...obj, ...this.mergedRowsDict[key] });
           delete this.mergedRowsDict[key];
         } else {
@@ -108,8 +134,11 @@ class ParseStream extends stream.Transform {
     } else if (this.mergedRowsArray && this.mergeKey) {
       if (this.mergeMode == 'merge') {
         for (const row of this.mergedRowsArray) {
-          const key = stableStringify(_.pick(row, this.mergeKey));
-          if (this.mergedRowsDict[key]) {
+          const key = rowMergeKey(row, this.mergeKey);
+          // empty-key rows are always inserted; duplicate keys are never auto-appended together
+          if (key === null) {
+            this.push(row);
+          } else if (!this.duplicateIncomingKeys?.has(key) && this.mergedRowsDict[key]) {
             this.push(row);
           }
         }

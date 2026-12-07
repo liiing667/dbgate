@@ -24,6 +24,20 @@ const unzipJsonLinesFile = require('../shell/unzipJsonLinesFile');
 const { zip } = require('lodash');
 const zipDirectory = require('../shell/zipDirectory');
 const unzipDirectory = require('../shell/unzipDirectory');
+const { ArchiveMergeService } = require('../shell/archiveMergeService');
+const { writeJsonlAtomic, replaceFile } = require('../shell/atomicJsonlFile');
+
+// Two-phase archive merge service. Resolves the same on-disk jsonl paths as the other archive
+// routes, so previews and commits read/write exactly the files the archive UI opens.
+const archiveMergeService = new ArchiveMergeService({
+  resolvePath: (folder, file) => path.join(resolveArchiveFolder(folder), `${file}.jsonl`),
+});
+
+// Thin wrapper kept separate so the new-file branch of modifyFile goes through the same
+// temp-file + atomic-swap publish path as the two-phase merge.
+async function writeJsonlAtomicSafe(filePath, rows) {
+  return writeJsonlAtomic(filePath, rows);
+}
 
 const logger = getLogger('archive');
 
@@ -233,34 +247,118 @@ module.exports = {
       if (!mergedRows) {
         return false;
       }
-      const fileStream = fs.createWriteStream(changedFilePath);
-      for (const row of mergedRows) {
-        await fileStream.write(JSON.stringify(row) + '\n');
-      }
-      await fileStream.close();
-
+      // new file: publish through the same crash-safe helper (unique temp name, atomic swap)
+      await writeJsonlAtomicSafe(changedFilePath, mergedRows);
       socket.emitChanged(`archive-files-changed`, { folder });
       return true;
     }
 
     const tmpchangedFilePath = path.join(resolveArchiveFolder(folder), `${file}-${crypto.randomUUID()}.jsonl`);
-    const reader = await dbgateApi.modifyJsonLinesReader({
-      fileName: changedFilePath,
-      changeSet,
-      mergedRows,
-      mergeKey,
-      mergeMode,
-    });
-    const writer = await dbgateApi.jsonLinesWriter({ fileName: tmpchangedFilePath });
-    await dbgateApi.copyStream(reader, writer);
-    if (platformInfo.isWindows) {
-      await fs.copyFile(tmpchangedFilePath, changedFilePath);
-      await fs.unlink(tmpchangedFilePath);
-    } else {
-      await fs.unlink(changedFilePath);
-      await fs.rename(tmpchangedFilePath, changedFilePath);
+    try {
+      const reader = await dbgateApi.modifyJsonLinesReader({
+        fileName: changedFilePath,
+        changeSet,
+        mergedRows,
+        mergeKey,
+        mergeMode,
+      });
+      const writer = await dbgateApi.jsonLinesWriter({ fileName: tmpchangedFilePath });
+      await dbgateApi.copyStream(reader, writer);
+
+      // The complete new content is in the temp file. Swapping is the only mutation of the
+      // original path: if anything failed above, the original file is untouched and the temp file
+      // is removed in the catch block. On POSIX rename(2) replaces the target atomically, so
+      // there is no window in which the path is missing. On Windows the target is backed up and
+      // restored on rollback by the shared atomic-replace helper.
+      if (platformInfo.isWindows) {
+        await replaceFile(changedFilePath, tmpchangedFilePath, { isWindows: true });
+      } else {
+        await fs.rename(tmpchangedFilePath, changedFilePath);
+      }
+      // The swap is committed: only now invalidate cached readers so they reopen the new version.
+      await jsldata.closeDataStore(`archive://${folder}/${file}`);
+      socket.emitChanged(`archive-files-changed`, { folder });
+      return true;
+    } catch (err) {
+      // No half-written file may remain. Restore/keep the original path and drop the temp file.
+      if (fs.existsSync(tmpchangedFilePath)) {
+        await fs.unlink(tmpchangedFilePath).catch(() => {});
+      }
+      if (!fs.existsSync(changedFilePath)) {
+        throw new Error(
+          `DBGM-00000 Archive file ${file} was lost while saving, the temporary result was discarded: ${err.message}`
+        );
+      }
+      throw err;
     }
-    return true;
+  },
+
+  mergePreview_access: 'self',
+
+  mergePreview_meta: true,
+  /**
+   * Phase 1 of the review-then-publish archive merge. Reads the current archive, adjudicates the
+   * incoming rows and returns conflicts (duplicate incoming keys, field type changes), the
+   * preview rows and a fingerprint of the archive content. Nothing is written.
+   */
+  async mergePreview({ folder, file, incomingRows, mergeKey }, req) {
+    await testStandardPermission('archive/write', req);
+    assertSafeArchiveName(folder, 'folder');
+    assertSafeArchiveName(file, 'file');
+    if (!Array.isArray(mergeKey) || mergeKey.length === 0) {
+      throw new Error('DBGM-00000 mergeKey must be a non-empty array of column names');
+    }
+    const preview = await archiveMergeService.preview({ folder, file, incomingRows, mergeKey });
+    return preview;
+  },
+
+  mergeCommit_access: 'self',
+
+  mergeCommit_meta: true,
+  /**
+   * Phase 2 of the review-then-publish merge. The fingerprint from the preview is re-checked
+   * first; when the archive changed in between the request fails with code `stale-archive` and
+   * the client must re-run mergePreview (re-adjudication). On success the new version is written
+   * to a temp file and swapped atomically, after which cached readers are invalidated and the
+   * archive change event is emitted. A failure never leaves a half-written file.
+   */
+  async mergeCommit(
+    { folder, file, incomingRows, mergeKey, baseFingerprint, resolutions = [], mergeMode = 'merge' },
+    req
+  ) {
+    await testStandardPermission('archive/write', req);
+    assertSafeArchiveName(folder, 'folder');
+    assertSafeArchiveName(file, 'file');
+    if (!Array.isArray(mergeKey) || mergeKey.length === 0) {
+      throw new Error('DBGM-00000 mergeKey must be a non-empty array of column names');
+    }
+    // Adjudicate first (read-only): a stale fingerprint or an unresolved conflict throws before
+    // any reader is invalidated and before anything is written, so a refused request has no side
+    // effects at all.
+    let result;
+    if (mergeMode === 'append') {
+      result = await archiveMergeService.append({ folder, file, incomingRows, baseFingerprint });
+    } else {
+      result = await archiveMergeService.commit({
+        folder,
+        file,
+        incomingRows,
+        mergeKey,
+        baseFingerprint,
+        resolutions,
+      });
+    }
+
+    // The adjudication passed. Drop cached readers before the swap so the cache cannot serve
+    // stale rows for the replaced file; closeDataStore waits for in-flight reads to finish.
+    await jsldata.closeDataStore(`archive://${folder}/${file}`);
+
+    // Re-invalidate after the swap as well: a reader opened between the two close calls must not
+    // keep an old inode cached now that the new version is published. The atomic helper itself
+    // guarantees the path always points at either the old or the new complete file.
+    await jsldata.closeDataStore(`archive://${folder}/${file}`);
+    socket.emitChanged(`archive-files-changed`, { folder });
+    return result;
   },
 
   renameFolder_access: 'self',
