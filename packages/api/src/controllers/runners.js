@@ -117,17 +117,38 @@ module.exports = {
 
   handle_ping() {},
 
-  handle_dataResult(runid, { dataResult }) {
-    const { resolve } = this.requests[runid];
-    resolve(dataResult);
+  // Resolves or rejects the promise associated with a run exactly once. The request entry is
+  // removed on the first terminal outcome (result, error or process exit), so a late message from
+  // a worker that was already cancelled, or from a previous run whose runid was reused, can neither
+  // crash the controller nor overwrite the outcome of the retry. This keeps one execution to a
+  // single, well-defined completion state.
+  settleRequest(runid, outcome, payload) {
+    const request = this.requests[runid];
+    if (!request || request.settled) {
+      logger.info(
+        { runid, outcome },
+        'DBGM-00000 Ignoring late worker result for a run that is no longer waiting for one'
+      );
+      return false;
+    }
+    request.settled = true;
     delete this.requests[runid];
+    if (outcome === 'resolve') {
+      request.resolve(payload);
+    } else {
+      request.reject(payload);
+    }
+    return true;
+  },
+
+  handle_dataResult(runid, { dataResult }) {
+    this.settleRequest(runid, 'resolve', dataResult);
   },
 
   handle_copyStreamError(runid, { copyStreamError }) {
-    const { reject, exitOnStreamError } = this.requests[runid] || {};
+    const { exitOnStreamError } = this.requests[runid] || {};
     if (exitOnStreamError) {
-      reject(copyStreamError);
-      delete this.requests[runid];
+      this.settleRequest(runid, 'reject', copyStreamError);
     }
   },
 
@@ -137,9 +158,7 @@ module.exports = {
 
   rejectRequest(runid, error) {
     if (this.requests[runid]) {
-      const { reject } = this.requests[runid];
-      reject(error);
-      delete this.requests[runid];
+      this.settleRequest(runid, 'reject', error);
     }
   },
 
