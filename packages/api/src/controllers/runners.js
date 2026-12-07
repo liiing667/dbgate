@@ -56,11 +56,54 @@ const logger = dbgateApi.getLogger('script');
 dbgateApi.initializeApiEnvironment();
 ${requirePluginsTemplate(extractPlugins(script), isExport)}
 require=null;
-async function run() {
+let __dbgateScriptError = null;
+let __dbgateFinalizersRan = false;
+
+async function __dbgateRunUserScript() {
 ${script}
-await dbgateApi.finalizer.run();
-logger.info('DBGM-00014 Finished job script');
 }
+
+async function __dbgateRunFinalizers() {
+  if (__dbgateFinalizersRan) return;
+  __dbgateFinalizersRan = true;
+  await dbgateApi.finalizer.run();
+}
+
+async function run() {
+  try {
+    await __dbgateRunUserScript();
+  } catch (error) {
+    __dbgateScriptError = error;
+    logger.error({ err: error }, 'DBGM-00000 Job script threw before its registered cleanup completed');
+  } finally {
+    try {
+      await __dbgateRunFinalizers();
+      logger.info('DBGM-00014 Finished job script');
+    } catch (finalizerError) {
+      logger.error({ err: finalizerError }, 'DBGM-00000 Job finalizer failed while cleaning up resources');
+      if (!__dbgateScriptError) __dbgateScriptError = finalizerError;
+    }
+  }
+  if (__dbgateScriptError) throw __dbgateScriptError;
+}
+
+let __dbgateShuttingDown = false;
+async function __dbgateShutdown(signal) {
+  if (__dbgateShuttingDown) return;
+  __dbgateShuttingDown = true;
+  try {
+    await __dbgateRunFinalizers();
+  } catch (error) {
+    logger.error({ err: error }, 'DBGM-00000 Finalizer failed during cancellation shutdown');
+  }
+  process.exit(signal === 'SIGINT' ? 130 : 143);
+}
+process.on('SIGTERM', () => {
+  __dbgateShutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  __dbgateShutdown('SIGINT');
+});
 dbgateApi.runScript(run);
 `;
 
@@ -143,7 +186,7 @@ module.exports = {
     }
   },
 
-  async startCore(runid, scriptText) {
+  async startCore(runid, scriptText, lifecycle = {}) {
     const settings = await config.getSettings();
     const directory = path.join(rundir(), runid);
     const scriptFile = path.join(uploadsdir(), runid + '.js');
@@ -187,14 +230,53 @@ module.exports = {
       }
     };
 
-    createLineStream(subprocess.stdout).on('data', pipeDispatcher('info'));
-    createLineStream(subprocess.stderr).on('data', pipeDispatcher('error'));
-    subprocess.on('exit', code => {
+    const stdoutLines = createLineStream(subprocess.stdout);
+    const stderrLines = createLineStream(subprocess.stderr);
+    stdoutLines.on('data', pipeDispatcher('info'));
+    stderrLines.on('data', pipeDispatcher('error'));
+    const stderrTail = [];
+    stderrLines.on('data', line => {
+      const text = typeof line === 'string' ? line : line?.toString?.() || '';
+      stderrTail.push(text.slice(-2000));
+      if (stderrTail.length > 12) stderrTail.shift();
+    });
+    let lifecycleSettled = false;
+    const settleLifecycle = event => {
+      if (lifecycleSettled) return;
+      lifecycleSettled = true;
+      if (typeof lifecycle.onTerminal === 'function') {
+        Promise.resolve(lifecycle.onTerminal(event)).catch(error => {
+          logger.error({ error: extractErrorLogData(error) }, 'DBGM-00000 Error recording runner terminal lifecycle');
+        });
+      }
+    };
+    const newOpened = {
+      runid,
+      subprocess,
+      cancelRequested: false,
+      killTimer: null,
+    };
+
+    subprocess.on('exit', (code, signal) => {
       // console.log('... EXITED', code);
       this.rejectRequest(runid, { message: 'DBGM-00281 No data returned, maybe input data source is too big' });
       logger.info({ code, pid: subprocess.pid }, 'DBGM-00016 Exited process');
       socket.emitOwned(socket.runnerOwnerKey(runid), `runner-done-${runid}`, code);
+      if (newOpened.killTimer) clearTimeout(newOpened.killTimer);
       this.opened = this.opened.filter(x => x.runid != runid);
+    });
+    // Wait for 'close', not 'exit': stdout/stderr line streams can still contain the final error
+    // lines when the process exit event fires, and the execution record should include that tail.
+    subprocess.on('close', (code, signal) => {
+      if (newOpened.killTimer) clearTimeout(newOpened.killTimer);
+      this.opened = this.opened.filter(x => x.runid != runid);
+      settleLifecycle({
+        kind: 'exit',
+        code,
+        signal,
+        cancelRequested: newOpened.cancelRequested,
+        stderrTail: stderrTail.join('\n').slice(-4000),
+      });
     });
     subprocess.on('error', error => {
       // console.log('... ERROR subprocess', error);
@@ -204,12 +286,10 @@ module.exports = {
         severity: 'error',
         message: error.toString(),
       });
+      if (newOpened.killTimer) clearTimeout(newOpened.killTimer);
       this.opened = this.opened.filter(x => x.runid != runid);
+      settleLifecycle({ kind: 'error', error });
     });
-    const newOpened = {
-      runid,
-      subprocess,
-    };
     this.opened.push(newOpened);
     subprocess.on('message', message => {
       // @ts-ignore
@@ -375,8 +455,8 @@ module.exports = {
   start_access: 'self',
 
   start_meta: true,
-  async start({ script }, req) {
-    const runid = crypto.randomUUID();
+  async start({ script }, req, options = {}) {
+    const runid = options.runId || crypto.randomUUID();
     // script output and progress go to the browser tab that started it (socket.emitOwned)
     socket.setOwner(socket.runnerOwnerKey(runid), socket.getStrmidFromRequest(req));
 
@@ -389,7 +469,7 @@ module.exports = {
       logJsonRunnerScript(req, script);
 
       const js = await jsonScriptToJavascript(script);
-      return this.startCore(runid, scriptTemplate(js, false));
+      return this.startCore(runid, scriptTemplate(js, false), options.lifecycle || {});
     }
 
     await testStandardPermission('run-shell-script', req);
@@ -418,7 +498,7 @@ module.exports = {
       message: 'DBGM-00287 Running JS script',
     });
 
-    return this.startCore(runid, scriptTemplate(script, false));
+    return this.startCore(runid, scriptTemplate(script, false), options.lifecycle || {});
   },
 
   getNodeScript_access: 'user',
@@ -437,7 +517,19 @@ module.exports = {
       throw new Error('DBGM-00288 Invalid runner');
     }
     if (runner.subprocess) {
-      runner.subprocess.kill();
+      runner.cancelRequested = true;
+      if (!runner.subprocess.killed) {
+        // Give the generated script's SIGTERM handler time to run registered finalizers.
+        runner.subprocess.kill('SIGTERM');
+      }
+      if (runner.killTimer) clearTimeout(runner.killTimer);
+      runner.killTimer = setTimeout(() => {
+        if (!runner.subprocess?.killed && runner.subprocess?.pid) {
+          logger.warn({ runid, pid: runner.subprocess.pid }, 'DBGM-00000 Runner did not finish cleanup after SIGTERM; sending SIGKILL');
+          runner.subprocess.kill('SIGKILL');
+        }
+      }, 5000);
+      runner.killTimer.unref?.();
     } else if (runner.cancel) {
       await runner.cancel();
     }

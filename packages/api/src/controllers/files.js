@@ -273,8 +273,12 @@ module.exports = {
       await fs.writeFile(path.join(dir, file), serialize(format, data));
       socket.emitChanged(`files-changed`, { folder });
       socket.emitChanged(`all-files-changed`);
-      if (folder == 'shell') {
-        scheduler.reload();
+      if (folder == 'shell' && typeof scheduler.reload === 'function') {
+        // Reload is transactional and returns a structured failure when the candidate is invalid;
+        // a rejected promise must not become an unhandled rejection after the file was saved.
+        scheduler.reload().catch(error => {
+          logger.error({ error: error?.message || String(error) }, 'DBGM-00000 Shell file saved but scheduler reload failed');
+        });
       }
       this.emitChangedFolder(folder);
 
