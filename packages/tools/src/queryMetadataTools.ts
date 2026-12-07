@@ -485,3 +485,64 @@ export function extractColumnMetadataFromSql(sql: string): { [resultColumnName: 
 
   return Object.fromEntries(columns.map(column => [column.resultColumnName, column.metadata]));
 }
+
+export interface QueryColumnBinding {
+  resultColumnName: string;
+  /** Zero-based position of the item in the SELECT list. */
+  selectItemIndex: number;
+  sourceColumnName: string;
+  tableName: string;
+  schemaName?: string;
+  /** Qualifier written in the query, usually a table alias. */
+  qualifier?: string;
+}
+
+export function extractQueryColumnBindingsFromSql(sql: string): QueryColumnBinding[] | null {
+  const tokens = getSingleStatementTokens(sql);
+  if (!tokens || hasBlockedConstruct(tokens, true)) return null;
+  if (!tokenMatches(tokens, 0, 'select')) return null;
+
+  const fromIndex = tokens.findIndex(token => token.lower == 'from');
+  if (fromIndex <= 0) return null;
+
+  const selectItems = splitSelectListItems(tokens, 0, fromIndex);
+  if (!selectItems) return null;
+
+  const singleTable = extractSingleTableFromSql(sql);
+  if (singleTable) {
+    const bindings: QueryColumnBinding[] = [];
+    selectItems.forEach((item, selectItemIndex) => {
+      const parsed = parseSelectListItem(item);
+      if (!parsed || parsed.wildcard) return;
+      bindings.push({
+        resultColumnName: parsed.resultColumnName,
+        selectItemIndex,
+        sourceColumnName: parsed.sourceColumnName,
+        tableName: singleTable.tableName,
+        schemaName: singleTable.schemaName,
+      });
+    });
+    return bindings.length > 0 ? bindings : null;
+  }
+
+  const resolvedTables = parseFromTables(tokens, fromIndex);
+  if (!resolvedTables) return null;
+
+  const bindings: QueryColumnBinding[] = [];
+  selectItems.forEach((item, selectItemIndex) => {
+    const parsed = parseQualifiedSelectListItem(item);
+    if (!parsed) return;
+    const table = resolveTable(resolvedTables, parsed.qualifier);
+    if (!table) return;
+    bindings.push({
+      resultColumnName: parsed.resultColumnName,
+      selectItemIndex,
+      sourceColumnName: parsed.sourceColumnName,
+      tableName: table.tableName,
+      schemaName: table.schemaName,
+      qualifier: parsed.qualifier,
+    });
+  });
+
+  return bindings.length > 0 ? bindings : null;
+}

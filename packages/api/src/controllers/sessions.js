@@ -370,6 +370,40 @@ module.exports = {
     return res.result || { state: 'ok' };
   },
 
+  planQueryResultChange_access: 'self',
+
+  planQueryResultChange_meta: true,
+  async planQueryResultChange({ sesid, request, options }, req) {
+    await testStandardPermission('dbops/query', req);
+    const session = await this.getSessionForRequest(sesid, req);
+    await testDatabaseRolePermission(session.conid, session.database, 'run_script', req);
+
+    const res = await this.sendRequest(session, { msgtype: 'planQueryResultChange', request, options });
+    if (res.errorMessage) {
+      return { errorMessage: res.errorMessage };
+    }
+    return res.plan || res;
+  },
+
+  executeQueryResultChangePlan_access: 'self',
+
+  executeQueryResultChangePlan_meta: true,
+  async executeQueryResultChangePlan({ sesid, request, options }, req) {
+    await testStandardPermission('dbops/query', req);
+    const session = await this.getSessionForRequest(sesid, req);
+    await testDatabaseRolePermission(session.conid, session.database, 'run_script', req);
+
+    const res = await this.sendRequest(session, {
+      msgtype: 'executeQueryResultChangePlan',
+      request,
+      options,
+    });
+    if (res.errorMessage) {
+      return { errorMessage: res.errorMessage };
+    }
+    return res;
+  },
+
   setIsolationLevel_access: 'self',
 
   setIsolationLevel_meta: true,

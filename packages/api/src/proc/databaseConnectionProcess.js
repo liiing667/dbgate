@@ -28,6 +28,7 @@ const fs = require('fs-extra');
 const { changeSetToSql } = require('dbgate-datalib');
 const _ = require('lodash');
 const { limitServerChatQueryResult } = require('../utility/serverChatQuery');
+const { handleQueryChangePlanMessage } = require('../utility/queryChangePlanProcess');
 
 const logger = getLogger('dbconnProcess');
 
@@ -477,6 +478,44 @@ async function handleSaveQueryResultData({ msgid, changeSet, sql }) {
   }
 }
 
+async function handlePlanQueryResultChange({ msgid, request, options }) {
+  await waitConnected();
+  await waitStructure();
+  const driver = requireEngineDriver(storedConnection);
+  try {
+    const plan = await handleQueryChangePlanMessage(
+      { msgid, request, options, mode: 'plan' },
+      { driver, dbhan, getDbinfo: () => analysedStructure, waitConnected: async () => {} }
+    );
+    process.send({ msgtype: 'response', msgid, plan });
+  } catch (err) {
+    process.send({
+      msgtype: 'response',
+      msgid,
+      errorMessage: extractErrorMessage(err, 'DBGM-00000 Error planning query result change'),
+    });
+  }
+}
+
+async function handleExecuteQueryResultChangePlan({ msgid, request, options }) {
+  await waitConnected();
+  await waitStructure();
+  const driver = requireEngineDriver(storedConnection);
+  try {
+    const result = await handleQueryChangePlanMessage(
+      { msgid, request, options, mode: 'execute' },
+      { driver, dbhan, getDbinfo: () => analysedStructure, waitConnected: async () => {} }
+    );
+    process.send({ msgtype: 'response', msgid, ...result });
+  } catch (err) {
+    process.send({
+      msgtype: 'response',
+      msgid,
+      errorMessage: extractErrorMessage(err, 'DBGM-00000 Error executing query result change plan'),
+    });
+  }
+}
+
 async function handleMultiCallMethod({ msgid, callList }) {
   try {
     const driver = requireEngineDriver(storedConnection);
@@ -744,6 +783,8 @@ const messageHandlers = {
   updateCollection: handleUpdateCollection,
   saveTableData: handleSaveTableData,
   saveQueryResultData: handleSaveQueryResultData,
+  planQueryResultChange: handlePlanQueryResultChange,
+  executeQueryResultChangePlan: handleExecuteQueryResultChangePlan,
   collectionData: handleCollectionData,
   loadKeys: handleLoadKeys,
   scanKeys: handleScanKeys,

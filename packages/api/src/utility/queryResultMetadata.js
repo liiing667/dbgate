@@ -2,6 +2,7 @@ const {
   extractSingleTableFromSql,
   extractColumnSourcesFromSql,
   extractColumnMetadataFromSql,
+  extractQueryColumnBindingsFromSql,
 } = require('dbgate-tools');
 
 function getColumnSourceName(columnSources, columnName) {
@@ -87,6 +88,61 @@ function getViewColumnNames(view) {
   const analysedColumns = view?.columns?.map(column => column.columnName).filter(Boolean);
   if (analysedColumns?.length) return analysedColumns;
   return extractCreateViewColumnNames(view?.createSql);
+}
+
+function resolveBindingForColumn(column, bindings, columnIndex, occurrenceByName, totalColumns) {
+  if (!bindings?.length) return null;
+
+  const sameName = bindings.filter(binding => namesEqual(binding.resultColumnName, column.columnName));
+  if (sameName.length == 1) return sameName[0];
+
+  if (sameName.length > 1) {
+    const nativeTable = column.tableName;
+    const nativeSchema = column.tableSchema;
+    const matchedTable = sameName.filter(
+      binding =>
+        (!nativeTable || namesEqual(binding.tableName, nativeTable)) &&
+        (!nativeSchema || !binding.schemaName || namesEqual(binding.schemaName, nativeSchema))
+    );
+    if (matchedTable.length == 1) return matchedTable[0];
+
+    const occurrence = occurrenceByName.get(column.columnName) || 0;
+    occurrenceByName.set(column.columnName, occurrence + 1);
+    return sameName[Math.min(occurrence, sameName.length - 1)] || sameName[0];
+  }
+
+  // Explicit SELECT-list ordinals are authoritative when the driver columns are in the same
+  // order and the parser resolved every explicit item.
+  if (
+    totalColumns == bindings.length &&
+    columnIndex != null &&
+    bindings[columnIndex] &&
+    namesEqual(bindings[columnIndex].resultColumnName, column.columnName)
+  ) {
+    return bindings[columnIndex];
+  }
+  return null;
+}
+
+function applySqlBindingsToColumns(columns, sql) {
+  const bindings = extractQueryColumnBindingsFromSql(sql);
+  if (!bindings?.length) return columns;
+  const occurrenceByName = new Map();
+  return columns.map((column, columnIndex) => {
+    const binding = resolveBindingForColumn(column, bindings, columnIndex, occurrenceByName, columns.length);
+    if (!binding) return column;
+    return {
+      ...column,
+      tableName: binding.tableName,
+      tableSchema: binding.schemaName || column.tableSchema,
+      sourceColumnName: binding.sourceColumnName,
+      sqlColumnBinding: {
+        resultColumnName: binding.resultColumnName,
+        selectItemIndex: binding.selectItemIndex,
+        qualifier: binding.qualifier || null,
+      },
+    };
+  });
 }
 
 function isSelectStarFromSingleTable(selectSql) {
@@ -290,12 +346,17 @@ async function enrichQueryResultColumns({ columns, sql, driver, dbhan, dbinfo, o
   if (driver.enrichColumnMetadata) {
     try {
       const enriched = resolveViewResultColumns(await driver.enrichColumnMetadata(dbhan, sql, columns, dbinfo), dbinfo);
-      if (enriched?.every(column => column.tableName && column.sourceColumnName)) return enriched;
+      const sqlBoundEnriched = applySqlBindingsToColumns(enriched, sql);
+      if (enriched?.every(column => column.tableName && column.sourceColumnName)) {
+        return resolveViewResultColumns(sqlBoundEnriched, dbinfo);
+      }
       if (enriched?.length == columns.length) columns = enriched;
     } catch (err) {
       onNativeMetadataError?.(err);
     }
   }
+
+  columns = applySqlBindingsToColumns(columns, sql);
 
   try {
     const columnMetadata = extractColumnMetadataFromSql(sql);
@@ -330,4 +391,5 @@ async function enrichQueryResultColumns({ columns, sql, driver, dbhan, dbinfo, o
 module.exports = {
   enrichQueryResultColumns,
   resolveViewResultColumns,
+  applySqlBindingsToColumns,
 };

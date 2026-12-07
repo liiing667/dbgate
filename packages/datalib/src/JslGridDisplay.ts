@@ -44,7 +44,9 @@ export class JslGridDisplay extends GridDisplay {
     this.editableStructure = editable && !queryResultEditing ? structure : null;
     if (queryResultEditing) {
       this.allowInsert = false;
-      this.allowDelete = false;
+      // A join row can represent several target tables.  The change plan resolves each target
+      // and its dependency impact before the delete is executed.
+      this.allowDelete = true;
       this.allowStructureChange = false;
       this.allowRowDocumentEdit = false;
     }

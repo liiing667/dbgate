@@ -14,6 +14,7 @@ const { getLogger, extractIntSettingsValue, extractBoolSettingsValue, extractErr
 const { changeSetToSql } = require('dbgate-datalib');
 const { scriptToSql } = require('dbgate-sqltree');
 const { handleQueryStream, QueryStreamTableWriter, allowExecuteCustomScript } = require('../utility/handleQueryStream');
+const { handleQueryChangePlanMessage } = require('../utility/queryChangePlanProcess');
 
 const logger = getLogger('sessionProcess');
 
@@ -272,6 +273,52 @@ async function handleSaveQueryResultData({ msgid, changeSet, sql, autoCommit }) 
   }
 }
 
+async function handlePlanQueryResultChange({ msgid, request, options }) {
+  lastActivity = new Date().getTime();
+  await waitConnected();
+  const driver = requireEngineDriver(storedConnection);
+  try {
+    const plan = await handleQueryChangePlanMessage(
+      { msgid, request, options, mode: 'plan' },
+      { driver, dbhan, getDbinfo: () => null, waitConnected: async () => {} }
+    );
+    process.send({ msgtype: 'response', msgid, plan });
+  } catch (err) {
+    process.send({
+      msgtype: 'response',
+      msgid,
+      errorMessage: extractErrorMessage(err, 'DBGM-00000 Error planning query result change'),
+    });
+  }
+}
+
+async function handleExecuteQueryResultChangePlan({ msgid, request, options }) {
+  lastActivity = new Date().getTime();
+  await waitConnected();
+  const driver = requireEngineDriver(storedConnection);
+  try {
+    if (!allowExecuteCustomScript(storedConnection, driver)) {
+      throw new Error('DBGM-00000 Connection is read-only');
+    }
+    executingScripts++;
+    try {
+      const result = await handleQueryChangePlanMessage(
+        { msgid, request, options, mode: 'execute' },
+        { driver, dbhan, getDbinfo: () => null, waitConnected: async () => {} }
+      );
+      process.send({ msgtype: 'response', msgid, ...result });
+    } finally {
+      executingScripts--;
+    }
+  } catch (err) {
+    process.send({
+      msgtype: 'response',
+      msgid,
+      errorMessage: extractErrorMessage(err, 'DBGM-00000 Error executing query result change plan'),
+    });
+  }
+}
+
 async function handleExecuteReader({ jslid, sql, fileName }) {
   lastActivity = new Date().getTime();
 
@@ -331,6 +378,8 @@ const messageHandlers = {
   setIsolationLevel: handleSetIsolationLevel,
   executeReader: handleExecuteReader,
   saveQueryResultData: handleSaveQueryResultData,
+  planQueryResultChange: handlePlanQueryResultChange,
+  executeQueryResultChangePlan: handleExecuteQueryResultChangePlan,
   startProfiler: handleStartProfiler,
   stopProfiler: handleStopProfiler,
   ping: handlePing,

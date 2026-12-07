@@ -53,7 +53,9 @@
   let lastResetExecuteNumber = null;
   let changedResultJslids = [];
 
-  $: queryResultEditingEnabled = isProApp();
+  // The change plan is the community-supported path for editable join results; the Pro gate
+  // remains in place for unrelated premium-only result features such as charts.
+  $: queryResultEditingEnabled = true;
   $: resultCount = resultInfos.length;
   $: changedResultJslids = resultInfos
     .map(info => info.jslid)
@@ -250,6 +252,7 @@
     const changeSet = {
       ...createChangeSet(),
       updates: _.flatten(changeSets.map(changeSet => changeSet.updates)),
+      deletes: _.flatten(changeSets.map(changeSet => changeSet.deletes || [])),
     };
     if (!changeSetContainsChanges(changeSet)) return null;
     const script = driver.createSaveChangeSetScript(changeSet, dbinfo, () =>
@@ -260,6 +263,47 @@
       changeSet,
       sql: scriptToSql(driver, script),
       engine: driver.engine,
+    };
+  }
+
+  export function getQueryChangePlanContext() {
+    if (!queryResultEditingEnabled) return null;
+    const targetJslids = getSaveTargetJslids();
+    const groups = targetJslids
+      .map(jslid => {
+        const info = queryResultInfos[jslid];
+        const changeSet = createQueryResultSaveChangeSet(changeSetStates[jslid]?.value, info);
+        return {
+          jslid,
+          columns: info?.columns || [],
+          changeSet,
+        };
+      })
+      .filter(group => changeSetContainsChanges(group.changeSet));
+
+    if (groups.length == 0) return null;
+
+    const changeSet = {
+      ...createChangeSet(),
+      updates: _.flatten(groups.map(group => group.changeSet.updates)),
+      deletes: _.flatten(groups.map(group => group.changeSet.deletes)),
+    };
+    let sql = null;
+    if (driver) {
+      const script = driver.createSaveChangeSetScript(changeSet, dbinfo, () =>
+        changeSetToSql(changeSet, dbinfo, driver.dialect)
+      );
+      sql = scriptToSql(driver, script);
+    }
+
+    return {
+      groups,
+      changeSet,
+      sql,
+      dbinfo,
+      engine: driver?.engine || null,
+      singleConnectionOnly: !!driver?.singleConnectionOnly,
+      targetJslids,
     };
   }
 

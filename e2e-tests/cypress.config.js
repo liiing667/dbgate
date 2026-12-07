@@ -46,6 +46,9 @@ module.exports = defineConfig({
             case 'multi-sql':
               serverProcess = exec('yarn start:multi-sql');
               break;
+            case 'query-change-plan':
+              serverProcess = exec('yarn start:query-change-plan');
+              break;
             case 'cloud':
               serverProcess = exec('yarn start:cloud');
               break;

@@ -650,6 +650,40 @@ module.exports = {
     return res.result || { state: 'ok' };
   },
 
+  planQueryResultChange_access: 'self',
+
+  planQueryResultChange_meta: true,
+  async planQueryResultChange({ conid, database, request, options }, req) {
+    await testConnectionPermission(conid, req);
+    await testDatabaseRolePermission(conid, database, 'run_script', req);
+
+    const opened = await this.ensureOpened(conid, database);
+    const res = await this.sendRequest(opened, { msgtype: 'planQueryResultChange', request, options });
+    if (res.errorMessage) {
+      return { errorMessage: res.errorMessage };
+    }
+    return res.plan || res;
+  },
+
+  executeQueryResultChangePlan_access: 'self',
+
+  executeQueryResultChangePlan_meta: true,
+  async executeQueryResultChangePlan({ conid, database, request, options }, req) {
+    await testConnectionPermission(conid, req);
+    await testDatabaseRolePermission(conid, database, 'run_script', req);
+
+    const opened = await this.ensureOpened(conid, database);
+    const res = await this.sendRequest(opened, {
+      msgtype: 'executeQueryResultChangePlan',
+      request,
+      options,
+    });
+    if (res.errorMessage) {
+      return { errorMessage: res.errorMessage };
+    }
+    return res;
+  },
+
   multiCallMethod_access: { connection: 'conid', database: 'database', databaseRole: 'write_data' },
 
   multiCallMethod_meta: true,

@@ -174,7 +174,7 @@
   import ToolStripDropDownButton from '../buttons/ToolStripDropDownButton.svelte';
   import { extractQueryParameters, replaceQueryParameters } from 'dbgate-query-splitter';
   import QueryParametersModal from '../modals/QueryParametersModal.svelte';
-  import ConfirmSqlModal from '../modals/ConfirmSqlModal.svelte';
+  import QueryChangePlanModal from '../modals/QueryChangePlanModal.svelte';
   import HorizontalSplitter from '../elements/HorizontalSplitter.svelte';
   import { v1 as uuidv1 } from 'uuid';
   import ToolStripButton from '../buttons/ToolStripButton.svelte';
@@ -355,13 +355,19 @@
   }
 
   export async function saveQueryResult() {
-    const saveInfo = domResultTabs?.getQueryResultSaveInfo?.();
-    if (!saveInfo) return;
-    showModal(ConfirmSqlModal, {
-      sql: saveInfo.sql,
-      engine: saveInfo.engine,
-      runAgainCheckbox: true,
-      onConfirm: (confirmedSql, values) => handleConfirmQueryResultSave(saveInfo, confirmedSql, values),
+    const planContext = domResultTabs?.getQueryChangePlanContext?.();
+    if (!planContext) return;
+    showModal(QueryChangePlanModal, {
+      ...planContext,
+      conid,
+      database,
+      sessionId,
+      onSaved: async ({ runAgain }) => {
+        showSnackbarSuccess(_t('query.resultChangesSaved', { defaultMessage: 'Result changes saved' }));
+        if (runAgain) {
+          await execute();
+        }
+      },
     });
   }
 

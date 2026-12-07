@@ -5,6 +5,7 @@ const {
   extractColumnSourcesFromSql,
   extractSingleTableFromSql,
   isSimpleSelectQuery,
+  extractQueryColumnBindingsFromSql,
 } = require('./queryMetadataTools');
 
 describe('queryMetadataTools', () => {
@@ -126,6 +127,54 @@ describe('queryMetadataTools', () => {
         order_id: { tableName: 'orders', sourceColumnName: 'id' },
         user_email: { tableName: 'users', sourceColumnName: 'email' },
       });
+    });
+
+    test('keeps ordered alias bindings for different source tables', () => {
+      const sql = `
+        SELECT o.id AS order_id, o.product_name AS product_alias,
+               u.id AS user_id, u.name AS user_alias
+        FROM orders AS o
+        INNER JOIN users AS u ON o.user_id = u.id
+      `;
+
+      expect(extractQueryColumnBindingsFromSql(sql)).toEqual([
+        {
+          resultColumnName: 'order_id',
+          selectItemIndex: 0,
+          sourceColumnName: 'id',
+          tableName: 'orders',
+          qualifier: 'o',
+        },
+        {
+          resultColumnName: 'product_alias',
+          selectItemIndex: 1,
+          sourceColumnName: 'product_name',
+          tableName: 'orders',
+          qualifier: 'o',
+        },
+        {
+          resultColumnName: 'user_id',
+          selectItemIndex: 2,
+          sourceColumnName: 'id',
+          tableName: 'users',
+          qualifier: 'u',
+        },
+        {
+          resultColumnName: 'user_alias',
+          selectItemIndex: 3,
+          sourceColumnName: 'name',
+          tableName: 'users',
+          qualifier: 'u',
+        },
+      ]);
+    });
+
+    test('preserves duplicate result names as separate ordered bindings', () => {
+      const sql = 'SELECT o.id, u.id FROM orders o JOIN users u ON o.user_id = u.id';
+      expect(extractQueryColumnBindingsFromSql(sql).map(binding => [binding.resultColumnName, binding.tableName])).toEqual([
+        ['id', 'orders'],
+        ['id', 'users'],
+      ]);
     });
 
     test('leaves unqualified joined columns unmapped', () => {

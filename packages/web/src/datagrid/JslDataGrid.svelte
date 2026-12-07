@@ -10,7 +10,6 @@
   import DataGrid from './DataGrid.svelte';
   import JslDataGridCore from './JslDataGridCore.svelte';
   import { useSettings } from '../utility/metadataLoaders';
-  import { isProApp } from '../utility/proTools';
 
   export let jslid;
   export let supportsReload = false;
@@ -74,7 +73,7 @@
 
   $: infoWithPairingId = generateTablePairingId($info);
   $: infoUsed = (allowChangeChangeSetStructure && changeSetState?.value?.structure) || infoWithPairingId;
-  $: effectiveQueryResultEditing = queryResultEditing && isProApp();
+  $: effectiveQueryResultEditing = queryResultEditing;
 
   // $: console.log('infoUsed', infoUsed);
 
