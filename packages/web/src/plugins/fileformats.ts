@@ -34,6 +34,17 @@ const jsonFormat = {
       apiName: 'keyField',
     },
     {
+      type: 'select',
+      name: 'keyFieldConflict',
+      label: 'Key field conflict (only for "Object" style)',
+      options: [
+        { name: 'Rename key field', value: 'rename' },
+        { name: 'Fail on conflict', value: 'error' },
+        { name: 'Overwrite original field (legacy)', value: 'overwrite' },
+      ],
+      apiName: 'keyFieldConflict',
+    },
+    {
       type: 'text',
       name: 'rootField',
       label: 'Root field',

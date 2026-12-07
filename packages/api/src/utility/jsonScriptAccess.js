@@ -27,6 +27,7 @@ const path = require('path');
 const FILE_FUNCTIONS = [
   'jsonLinesReader',
   'jsonReader',
+  'jsonMigrationPreview',
   'jslDataReader',
   'archiveReader',
   'jsonLinesWriter',

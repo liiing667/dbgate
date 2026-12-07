@@ -29,6 +29,7 @@ const dataReplicator = require('./dataReplicator');
 const dbModelToJson = require('./dbModelToJson');
 const jsonToDbModel = require('./jsonToDbModel');
 const jsonReader = require('./jsonReader');
+const jsonMigrationPreview = require('./jsonMigrationPreview');
 const dataTypeMapperTransform = require('./dataTypeMapperTransform');
 const sqlTextReplacementTransform = require('./sqlTextReplacementTransform');
 const autoIndexForeignKeysTransform = require('./autoIndexForeignKeysTransform');
@@ -50,6 +51,7 @@ const dbgateApi = {
   jsonLinesWriter,
   jsonLinesReader,
   jsonReader,
+  jsonMigrationPreview,
   jsonWriter,
   sqlDataWriter,
   fakeObjectReader,

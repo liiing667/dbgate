@@ -6,16 +6,18 @@ const { pick } = require('stream-json/filters/pick.js');
 const { streamArray } = require('stream-json/streamers/stream-array.js');
 const { streamObject } = require('stream-json/streamers/stream-object.js');
 const download = require('./download');
+const { applySourceKey } = require('../utility/jsonKeyField');
 
 const logger = getLogger('jsonReader');
 
 class ParseStream extends stream.Transform {
-  constructor({ limitRows, jsonStyle, keyField }) {
+  constructor({ limitRows, jsonStyle, keyField, keyFieldConflict }) {
     super({ objectMode: true });
     this.wasHeader = false;
     this.limitRows = limitRows;
     this.jsonStyle = jsonStyle;
     this.keyField = keyField || '_key';
+    this.keyFieldConflict = keyFieldConflict || 'rename';
     this.rowsWritten = 0;
   }
   _transform(chunk, encoding, done) {
@@ -29,10 +31,18 @@ class ParseStream extends stream.Transform {
     }
     if (!this.limitRows || this.rowsWritten < this.limitRows) {
       if (this.jsonStyle === 'object') {
-        this.push({
-          ...chunk.value,
-          [this.keyField]: chunk.key,
-        });
+        let row;
+        try {
+          // the source key must not silently overwrite an original field with the same name
+          row = applySourceKey(chunk.value, chunk.key, {
+            keyField: this.keyField,
+            keyFieldConflict: this.keyFieldConflict,
+          }).row;
+        } catch (err) {
+          done(err);
+          return;
+        }
+        this.push(row);
       } else {
         this.push(chunk.value);
       }
@@ -49,6 +59,9 @@ class ParseStream extends stream.Transform {
  * @param {string} options.fileName - file name or URL
  * @param {string} options.jsonStyle - 'object' or 'array'
  * @param {string} [options.keyField] - key field for object style
+ * @param {string} [options.keyFieldConflict] - how to handle an original field named like keyField:
+ *   'rename' (default, the source key is stored in a suffixed field), 'error' (the row is rejected),
+ *   'overwrite' (legacy, the source key overwrites the original field)
  * @param {string} [options.rootField] - root field for object style
  * @param {string} [options.encoding] - encoding of the file
  * @param {number} [options.limitRows] - maximum number of rows to read
@@ -58,6 +71,7 @@ async function jsonReader({
   fileName,
   jsonStyle,
   keyField = '_key',
+  keyFieldConflict = 'rename',
   rootField = null,
   encoding = 'utf-8',
   limitRows = undefined,
@@ -77,7 +91,7 @@ async function jsonReader({
 
   // fileStream.pipe(parseJsonStream);
 
-  const parseStream = new ParseStream({ limitRows, jsonStyle, keyField });
+  const parseStream = new ParseStream({ limitRows, jsonStyle, keyField, keyFieldConflict });
 
   const tramsformer = jsonStyle === 'object' ? streamObject.asStream() : streamArray.asStream();
 
