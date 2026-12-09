@@ -3,9 +3,14 @@ import sqlFormatter from 'sql-formatter';
 import { driverBase, findEngineDriver } from 'dbgate-tools';
 import type { DatabaseInfo } from 'dbgate-types';
 
-function extractDbObjectInfo(dbinfo: DatabaseInfo, { objectTypeField, pureName, schemaName }) {
+function extractDbObjectInfo(dbinfo: DatabaseInfo, { objectId, objectTypeField, pureName, schemaName }: any) {
   if (!dbinfo) return null;
-  return dbinfo[objectTypeField || 'tables'].find(x => x.pureName == pureName && x.schemaName == schemaName);
+  const list = dbinfo[objectTypeField || 'tables'] || [];
+  if (objectId) {
+    const exact = list.find(x => x.objectId == objectId);
+    if (exact) return exact;
+  }
+  return list.find(x => x.pureName == pureName && x.schemaName == schemaName);
 }
 
 async function generateTableSql(extensions, props, dumpProc, format = false, dbinfo?: DatabaseInfo, connectionInfo?) {

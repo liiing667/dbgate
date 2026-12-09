@@ -1,6 +1,9 @@
 import { __t } from '../translations';
 import { trackUsage } from '../utility/usageAnalytics';
 export function matchDatabaseObjectAppObject(obj1, obj2) {
+  if (obj1?.objectId && obj2?.objectId && obj1.objectId != obj2.objectId) {
+    return false;
+  }
   return (
     obj1?.objectTypeField == obj2?.objectTypeField &&
     obj1?.conid == obj2?.conid &&

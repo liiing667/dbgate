@@ -1,5 +1,8 @@
 const columns = require('./columns');
 const tableList = require('./tableList');
+const tableSizes = require('./tableSizes');
+const tablePages = require('./tablePages');
+const pendingLocks = require('./pendingLocks');
 const viewModifications = require('./viewModifications');
 const matviewModifications = require('./matviewModifications');
 const primaryKeys = require('./primaryKeys');
@@ -27,6 +30,9 @@ const tableModifications = require('./tableModifications');
 module.exports = {
   columns,
   tableList,
+  tableSizes,
+  tablePages,
+  pendingLocks,
   viewModifications,
   primaryKeys,
   foreignKeys,

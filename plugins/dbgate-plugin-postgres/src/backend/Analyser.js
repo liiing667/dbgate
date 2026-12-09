@@ -74,26 +74,58 @@ function getParametersSqlString(parameters = []) {
     .join(', ');
 }
 
+function getRoutineObjectId(typeField, schemaName, pureName, identityArguments) {
+  return `${typeField}:${schemaName}.${pureName}(${identityArguments ?? ''})`;
+}
+
+function buildRoutineCreateSql(routine, parameters) {
+  const { definition, schema_name, pure_name, language, data_type, object_type, arguments: args } = routine;
+  const definitionStart = definition?.trimStart().toUpperCase() ?? '';
+  if (
+    definitionStart.startsWith('CREATE FUNCTION') ||
+    definitionStart.startsWith('CREATE PROCEDURE') ||
+    definitionStart.startsWith('CREATE OR REPLACE FUNCTION') ||
+    definitionStart.startsWith('CREATE OR REPLACE PROCEDURE')
+  ) {
+    return definition;
+  }
+  const kind = object_type == 'PROCEDURE' ? 'PROCEDURE' : 'FUNCTION';
+  const returns = kind == 'FUNCTION' ? ` RETURNS ${(data_type ?? '').toUpperCase()}` : '';
+  const parameterSql = args ?? getParametersSqlString(parameters);
+  return `CREATE ${kind} "${schema_name}"."${pure_name}"(${parameterSql})${returns} LANGUAGE ${language}\nAS\n$$\n${definition ?? ''}\n$$`;
+}
+
 class Analyser extends DatabaseAnalyser {
   constructor(dbhan, driver, version) {
     super(dbhan, driver, version);
   }
 
   createQuery(resFileName, typeFields, replacements = {}) {
+    const useCatalogHashes = /^(cockroach|redshift)@/.test(this.driver.engine || '');
     const query = super.createQuery(sql[resFileName], typeFields, {
       ...replacements,
       $typeAggFunc: this.driver.dialect.stringAgg ? 'string_agg' : 'max',
       $typeAggParam: this.driver.dialect.stringAgg ? ", '|'" : '',
       $hashColumnAggTail: this.driver.dialect.stringAgg ? ", ',' ORDER BY a.attnum" : '',
       $hashConstraintAggTail: this.driver.dialect.stringAgg ? ", ',' ORDER BY con.conname" : '',
+      $hashIndexAggTail: this.driver.dialect.stringAgg ? ", ',' ORDER BY ix.indexrelid" : '',
+      $constraintHashExpr: useCatalogHashes
+        ? `COALESCE(con.conkey::text, '') || ':' || COALESCE(con.confkey::text, '') || ':' || con.confupdtype::text || ':' || con.confdeltype::text`
+        : `pg_get_constraintdef(con.oid)`,
+      $indexHashExpr: useCatalogHashes
+        ? `i.relname || ':' || ix.indisunique::text || ':' || ix.indkey::text || ':' || ix.indoption::text || ':' || COALESCE(ix.indpred::text, '')`
+        : `pg_get_indexdef(ix.indexrelid)`,
       $md5Function: this.dialect?.isFipsComplianceOn ? 'LENGTH' : 'MD5',
     });
     return query;
   }
 
   async _computeSingleObjectId() {
-    const { typeField, schemaName, pureName } = this.singleObjectFilter;
-    this.singleObjectId = `${typeField}:${schemaName || 'public'}.${pureName}`;
+    const { typeField, schemaName, pureName, identityArguments } = this.singleObjectFilter;
+    this.singleObjectId =
+      identityArguments != null
+        ? getRoutineObjectId(typeField, schemaName || 'public', pureName, identityArguments)
+        : `${typeField}:${schemaName || 'public'}.${pureName}`;
   }
 
   async _runAnalysis() {
@@ -101,10 +133,29 @@ class Analyser extends DatabaseAnalyser {
     const routinesQueryName = useInfoSchema ? 'routinesInfoSchema' : 'routines';
     const proceduresParametersQueryName = useInfoSchema ? 'proceduresParametersInfoSchema' : 'proceduresParameters';
 
+    await this._reportPendingObjects();
+
+    // A strong lock means one relation is being changed. Reuse the last complete
+    // snapshot for every other object instead of issuing catalogue queries that
+    // can queue behind the DDL. The locked relation is already reported as
+    // pending; the process-level retry refreshes it after the lock is released.
+    const previousCompleteStructure = this.structure || this.dbhan.previousAnalysedStructure;
+    if ((this.pendingLockObjects || []).length > 0 && previousCompleteStructure?.tables?.length) {
+      this.logger.warn(
+        {
+          ...this.getLogDbInfo(),
+          pendingObjects: this.pendingLockObjects.map(x => x.objectId),
+        },
+        'DBGM-00000 Reusing previous complete structure while relation changes are pending'
+      );
+      return previousCompleteStructure;
+    }
+
     // Run all independent queries in parallel
     this.feedback({ analysingMessage: 'DBGM-00241 Loading database structure' });
     const [
       tables,
+      tableSizes,
       views,
       columns,
       pkColumns,
@@ -119,22 +170,21 @@ class Analyser extends DatabaseAnalyser {
       triggers,
     ] = await Promise.all([
       this.analyserQuery('tableList', ['tables']),
+      this._loadTableSizes(['tables']),
       this.analyserQuery('views', ['views']),
       this.analyserQuery('columns', ['tables', 'views']),
       this.analyserQuery('primaryKeys', ['tables']),
       this.analyserQuery('foreignKeys', ['tables']),
       this.analyserQuery('uniqueNames', ['tables']),
       this.analyserQuery(routinesQueryName, ['procedures', 'functions']),
-      this.analyserQuery(proceduresParametersQueryName),
+      this.analyserQuery(proceduresParametersQueryName, ['procedures', 'functions']),
       this.driver.__analyserInternals.skipIndexes
         ? Promise.resolve({ rows: [] })
         : this.analyserQuery('indexes', ['tables']),
       this.driver.__analyserInternals.skipIndexes
         ? Promise.resolve({ rows: [] })
         : this.analyserQuery('indexcols', ['tables']),
-      this.driver.dialect.materializedViews
-        ? this.analyserQuery('matviews', ['matviews'])
-        : Promise.resolve(null),
+      this.driver.dialect.materializedViews ? this.analyserQuery('matviews', ['matviews']) : Promise.resolve(null),
       this.driver.dialect.materializedViews
         ? this.analyserQuery('matviewColumns', ['matviews'])
         : Promise.resolve(null),
@@ -148,12 +198,8 @@ class Analyser extends DatabaseAnalyser {
     const hasGeography = views.rows.find(x => x.pure_name == 'geography_columns' && x.schema_name == 'public');
     if (hasGeometry || hasGeography) {
       const [geomCols, geogCols] = await Promise.all([
-        hasGeometry
-          ? this.analyserQuery('geometryColumns', ['tables'])
-          : Promise.resolve({ rows: [] }),
-        hasGeography
-          ? this.analyserQuery('geographyColumns', ['tables'])
-          : Promise.resolve({ rows: [] }),
+        hasGeometry ? this.analyserQuery('geometryColumns', ['tables']) : Promise.resolve({ rows: [] }),
+        hasGeography ? this.analyserQuery('geographyColumns', ['tables']) : Promise.resolve({ rows: [] }),
       ]);
       geometryColumns = geomCols;
       geographyColumns = geogCols;
@@ -164,8 +210,15 @@ class Analyser extends DatabaseAnalyser {
     // Pre-build lookup maps for O(1) access instead of O(n) scanning per table/view
     const columnsByTable = _.groupBy(columns.rows, x => `${x.schema_name}.${x.pure_name}`);
     const indexcolsByOidAttnum = _.keyBy(indexcols.rows, x => `${x.oid}_${x.attnum}`);
-    const uniqueNameSet = new Set(uniqueNames.rows.map(x => x.constraint_name));
+    const uniqueNameSet = new Set(uniqueNames.rows.map(x => `${x.schema_name}.${x.constraint_name}`));
     const indexesByTable = _.groupBy(indexes.rows, x => `${x.schema_name}.${x.table_name}`);
+    const sizeByTable = _.keyBy(tableSizes?.rows || [], x => `${x.schema_name}.${x.pure_name}`);
+    const previousStructure = this.structure || this.dbhan.previousAnalysedStructure;
+    const pendingLockedTables = new Set(
+      (this.pendingLockObjects || [])
+        .filter(x => x.objectTypeField == 'tables')
+        .map(x => `${x.schemaName}.${x.pureName}`)
+    );
     const matviewColumnsByTable = matviewColumns
       ? _.groupBy(matviewColumns.rows, x => `${x.schema_name}.${x.pure_name}`)
       : {};
@@ -192,49 +245,34 @@ class Analyser extends DatabaseAnalyser {
     }));
     const pkByTable = _.groupBy(pkColumnsMapped, x => `${x.schemaName}.${x.pureName}`);
 
-    const procedureParameters = routineParametersRows.rows
-      .filter(i => i.routine_type == 'PROCEDURE')
-      .map(i => ({
+    const parametersByRoutineId = _.groupBy(routineParametersRows.rows, x => String(x.routine_id));
+    const getRoutineParameters = routineId =>
+      (parametersByRoutineId[String(routineId)] || []).map(i => ({
         pureName: i.pure_name,
         parameterName: i.parameter_name,
         dataType: normalizeTypeName(i.data_type),
         parameterMode: i.parameter_mode,
         schemaName: i.schema_name,
       }));
-
-    const procedureNameToParameters = procedureParameters.reduce((acc, row) => {
-      if (!acc[`${row.schemaName}.${row.pureName}`]) acc[`${row.schemaName}.${row.pureName}`] = [];
-      acc[`${row.schemaName}.${row.pureName}`].push(row);
-
-      return acc;
-    }, {});
-
-    const functionParameters = routineParametersRows.rows
-      .filter(i => i.routine_type == 'FUNCTION')
-      .map(i => ({
-        pureName: i.pure_name,
-        parameterName: i.parameter_name,
-        dataType: normalizeTypeName(i.data_type),
-        parameterMode: i.parameter_mode,
-        schemaName: i.schema_name,
-      }));
-
-    const functionNameToParameters = functionParameters.reduce((acc, row) => {
-      if (!acc[`${row.schemaName}.${row.pureName}`]) acc[`${row.schemaName}.${row.pureName}`] = [];
-      acc[`${row.schemaName}.${row.pureName}`].push(row);
-
-      return acc;
-    }, {});
 
     const res = {
       tables: tables.rows.map(table => {
         const tableKey = `${table.schema_name}.${table.pure_name}`;
+        const previousTable = pendingLockedTables.has(tableKey)
+          ? (previousStructure?.tables || []).find(
+              x => x.schemaName == table.schema_name && x.pureName == table.pure_name
+            )
+          : null;
+        const sizeBytes =
+          previousTable?.sizeBytes != null ? previousTable.sizeBytes : (sizeByTable[tableKey]?.size_bytes ?? null);
         const newTable = {
           pureName: table.pure_name,
           schemaName: table.schema_name,
-          sizeBytes: table.size_bytes,
+          sizeBytes,
           objectId: `tables:${table.schema_name}.${table.pure_name}`,
-          contentHash: table.hash_code_columns ? `${table.hash_code_columns}-${table.hash_code_constraints}` : null,
+          contentHash: table.hash_code_columns
+            ? `${table.hash_code_columns}-${table.hash_code_constraints}-${table.hash_code_indexes}`
+            : null,
         };
         const tableIndexes = indexesByTable[tableKey] || [];
         return {
@@ -245,7 +283,7 @@ class Analyser extends DatabaseAnalyser {
           primaryKey: DatabaseAnalyser.extractPrimaryKeys(newTable, pkByTable[tableKey] || []),
           foreignKeys: DatabaseAnalyser.extractForeignKeys(newTable, fkByTable[tableKey] || []),
           indexes: tableIndexes
-            .filter(x => !uniqueNameSet.has(x.index_name))
+            .filter(x => !uniqueNameSet.has(`${x.schema_name}.${x.index_name}`))
             .map(idx => {
               const indOptionSplit = idx.indoption.split(' ');
               return {
@@ -264,7 +302,7 @@ class Analyser extends DatabaseAnalyser {
               };
             }),
           uniques: tableIndexes
-            .filter(x => uniqueNameSet.has(x.index_name))
+            .filter(x => uniqueNameSet.has(`${x.schema_name}.${x.index_name}`))
             .map(idx => ({
               constraintName: idx.index_name,
               columns: _.compact(
@@ -296,35 +334,42 @@ class Analyser extends DatabaseAnalyser {
             schemaName: matview.schema_name,
             contentHash: matview.hash_code,
             createSql: `CREATE MATERIALIZED VIEW "${matview.schema_name}"."${matview.pure_name}"\nAS\n${matview.definition}`,
-            columns: (matviewColumnsByTable[`${matview.schema_name}.${matview.pure_name}`] || [])
-              .map(col => getColumnInfo(col)),
+            columns: (matviewColumnsByTable[`${matview.schema_name}.${matview.pure_name}`] || []).map(col =>
+              getColumnInfo(col)
+            ),
           }))
         : undefined,
       procedures: routines.rows
         .filter(x => x.object_type == 'PROCEDURE')
-        .map(proc => ({
-          objectId: `procedures:${proc.schema_name}.${proc.pure_name}`,
-          pureName: proc.pure_name,
-          schemaName: proc.schema_name,
-          createSql: `CREATE PROCEDURE "${proc.schema_name}"."${proc.pure_name}"(${getParametersSqlString(
-            procedureNameToParameters[`${proc.schema_name}.${proc.pure_name}`]
-          )}) LANGUAGE ${proc.language}\nAS\n$$\n${proc.definition}\n$$`,
-          contentHash: proc.hash_code,
-          parameters: procedureNameToParameters[`${proc.schema_name}.${proc.pure_name}`],
-        })),
+        .map(proc => {
+          const parameters = getRoutineParameters(proc.routine_id);
+          return {
+            objectId: getRoutineObjectId('procedures', proc.schema_name, proc.pure_name, proc.identity_arguments),
+            pureName: proc.pure_name,
+            schemaName: proc.schema_name,
+            identityArguments: proc.identity_arguments,
+            arguments: proc.arguments,
+            createSql: buildRoutineCreateSql(proc, parameters),
+            contentHash: proc.hash_code,
+            parameters,
+          };
+        }),
       functions: routines.rows
         .filter(x => x.object_type == 'FUNCTION')
-        .map(func => ({
-          objectId: `functions:${func.schema_name}.${func.pure_name}`,
-          createSql: `CREATE FUNCTION "${func.schema_name}"."${func.pure_name}"(${getParametersSqlString(
-            functionNameToParameters[`${func.schema_name}.${func.pure_name}`]
-          )}) RETURNS ${func.data_type.toUpperCase()} LANGUAGE ${func.language}\nAS\n$$\n${func.definition}\n$$`,
-          pureName: func.pure_name,
-          schemaName: func.schema_name,
-          contentHash: func.hash_code,
-          parameters: functionNameToParameters[`${func.schema_name}.${func.pure_name}`],
-          returnType: func.data_type,
-        })),
+        .map(func => {
+          const parameters = getRoutineParameters(func.routine_id);
+          return {
+            objectId: getRoutineObjectId('functions', func.schema_name, func.pure_name, func.identity_arguments),
+            createSql: buildRoutineCreateSql(func, parameters),
+            pureName: func.pure_name,
+            schemaName: func.schema_name,
+            identityArguments: func.identity_arguments,
+            arguments: func.arguments,
+            contentHash: func.hash_code,
+            parameters,
+            returnType: func.data_type,
+          };
+        }),
       triggers: triggers.rows.map(row => ({
         pureName: row.trigger_name,
         trigerName: row.trigger_name,
@@ -362,6 +407,91 @@ class Analyser extends DatabaseAnalyser {
     return res;
   }
 
+  async _loadTableSizes(typeFields) {
+    const sizes = await this.analyserQuery('tableSizes', typeFields, {}, { commandTimeout: 1000 });
+    if (!sizes.isError) {
+      return sizes;
+    }
+    // The strong-lock guard in tableSizes should normally prevent waiting.
+    // If a lock was acquired between the guard and pg_relation_size, fall back
+    // to the lock-free page count so that the rest of the structure is still
+    // available in time.
+    return this.analyserQuery('tablePages', typeFields);
+  }
+
+  async _getPendingObjects() {
+    if (this.singleObjectFilter) return [];
+    const query = this.createQuery('pendingLocks', undefined);
+    if (!query) return [];
+    try {
+      const res = await this.driver.query(this.dbhan, query, { commandTimeout: 500 });
+      return (res.rows || []).map(row => ({
+        objectId: `tables:${row.schema_name}.${row.pure_name}`,
+        objectTypeField: 'tables',
+        schemaName: row.schema_name,
+        pureName: row.pure_name,
+        lockMode: row.lock_mode,
+        action: 'change',
+        pending: true,
+      }));
+    } catch (err) {
+      this.logger.warn(
+        { ...this.getLogDbInfo(), error: err && err.message },
+        'DBGM-00000 Could not load pending structure lock information'
+      );
+      return [];
+    }
+  }
+
+  async _reportPendingObjects(modifications = this.modifications) {
+    const pendingLocks = await this._getPendingObjects();
+    this.pendingLockObjects = pendingLocks;
+    const pending = [...pendingLocks];
+    for (const modification of modifications || []) {
+      if (!modification.objectId || !modification.objectTypeField) continue;
+      if (!modification.newName && !modification.oldName) continue;
+      const name = modification.newName || modification.oldName;
+      pending.push({
+        objectId: modification.objectId,
+        objectTypeField: modification.objectTypeField,
+        schemaName: name.schemaName,
+        pureName: name.pureName,
+        action: modification.action,
+        pending: true,
+      });
+    }
+
+    const seen = new Set();
+    this.pendingObjects = pending.filter(item => {
+      if (seen.has(item.objectId)) return false;
+      seen.add(item.objectId);
+      return true;
+    });
+    this.feedback({
+      pendingObjects: this.pendingObjects,
+      pendingAll: false,
+      pendingLocks,
+    });
+    return this.pendingObjects;
+  }
+
+  async reportPendingModifications(modifications) {
+    return this._reportPendingObjects(modifications);
+  }
+
+  async incrementalAnalysis(structure) {
+    const pending = await this._reportPendingObjects([]);
+    if (pending.length > 0) {
+      // Do not compute the full modification snapshot while a DDL is waiting
+      // for a lock. It would reread every object (including all function
+      // definitions) only to return the same structure again. The pending
+      // table is reported, remaining objects stay available from the previous
+      // complete structure, and the refresh is retried once the lock is gone.
+      return null;
+    }
+    return super.incrementalAnalysis(structure);
+  }
+
   async _getFastSnapshot() {
     const useInfoSchema = this.driver.__analyserInternals.useInfoSchemaRoutines;
     const routineModificationsQueryName = useInfoSchema ? 'routineModificationsInfoSchema' : 'routineModifications';
@@ -375,9 +505,7 @@ class Analyser extends DatabaseAnalyser {
     ] = await Promise.all([
       this.analyserQuery('tableModifications'),
       this.analyserQuery('viewModifications'),
-      this.driver.dialect.materializedViews
-        ? this.analyserQuery('matviewModifications')
-        : Promise.resolve(null),
+      this.driver.dialect.materializedViews ? this.analyserQuery('matviewModifications') : Promise.resolve(null),
       this.analyserQuery(routineModificationsQueryName),
     ]);
 
@@ -386,7 +514,7 @@ class Analyser extends DatabaseAnalyser {
         objectId: `tables:${x.schema_name}.${x.pure_name}`,
         pureName: x.pure_name,
         schemaName: x.schema_name,
-        contentHash: `${x.hash_code_columns}-${x.hash_code_constraints}`,
+        contentHash: `${x.hash_code_columns}-${x.hash_code_constraints}-${x.hash_code_indexes}`,
       })),
       views: viewModificationsQueryData.rows.map(x => ({
         objectId: `views:${x.schema_name}.${x.pure_name}`,
@@ -405,7 +533,7 @@ class Analyser extends DatabaseAnalyser {
       procedures: routineModificationsQueryData.rows
         .filter(x => x.object_type == 'PROCEDURE')
         .map(x => ({
-          objectId: `procedures:${x.schema_name}.${x.pure_name}`,
+          objectId: getRoutineObjectId('procedures', x.schema_name, x.pure_name, x.identity_arguments),
           pureName: x.pure_name,
           schemaName: x.schema_name,
           contentHash: x.hash_code,
@@ -413,7 +541,7 @@ class Analyser extends DatabaseAnalyser {
       functions: routineModificationsQueryData.rows
         .filter(x => x.object_type == 'FUNCTION')
         .map(x => ({
-          objectId: `functions:${x.schema_name}.${x.pure_name}`,
+          objectId: getRoutineObjectId('functions', x.schema_name, x.pure_name, x.identity_arguments),
           pureName: x.pure_name,
           schemaName: x.schema_name,
           contentHash: x.hash_code,

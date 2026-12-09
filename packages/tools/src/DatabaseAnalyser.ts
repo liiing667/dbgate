@@ -67,6 +67,13 @@ export class DatabaseAnalyser<TClient = any> {
 
   async _computeSingleObjectId() {}
 
+  // Optional hook for drivers which can report structure objects that are
+  // currently being changed in the database. The base implementation does not
+  // need this, but increment analysis calls it before re-reading changed
+  // objects, so that clients can expose them as pending instead of silently
+  // showing stale data.
+  reportPendingModifications?(modifications: DatabaseModification[]): void | Promise<void>;
+
   // Escapes a value (database or schema name, object id, ...) for use inside a string literal of the
   // analysed database. Names come from the client or from the database itself, so they must never be
   // put into a query unescaped.
@@ -160,6 +167,7 @@ export class DatabaseAnalyser<TClient = any> {
       }
 
       this.modifications = structureModifications;
+      await this.reportPendingModifications?.(structureModifications);
       if (structureWithRowCounts) this.structure = structureWithRowCounts;
       logger.info(
         { ...this.getLogDbInfo(), modifications: this.modifications },
@@ -382,7 +390,7 @@ export class DatabaseAnalyser<TClient = any> {
     return [..._compact(res), ...this.getDeletedObjects(snapshot)];
   }
 
-  async analyserQuery(template, typeFields, replacements = {}) {
+  async analyserQuery(template, typeFields, replacements = {}, queryOptions = {}) {
     const sql = this.createQuery(template, typeFields, replacements);
 
     if (!sql) {
@@ -391,7 +399,7 @@ export class DatabaseAnalyser<TClient = any> {
       };
     }
     try {
-      const res = await this.driver.query(this.dbhan, sql);
+      const res = await this.driver.query(this.dbhan, sql, queryOptions);
       this.logger.debug(
         { ...this.getLogDbInfo(), rows: res.rows.length, template },
         `DBGM-00129 Loaded analyser query`

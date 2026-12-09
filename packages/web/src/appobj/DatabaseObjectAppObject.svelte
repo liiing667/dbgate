@@ -47,6 +47,17 @@
 
   export const createTitle = ({ schemaName, pureName }) => (schemaName ? `${schemaName}.${pureName}` : pureName);
 
+  export const getObjectTestId = data => {
+    const identity =
+      data?.objectId ||
+      [data?.objectTypeField, data?.schemaName || 'public', data?.pureName, data?.identityArguments ?? ''].join('_');
+    const identifier = String(identity)
+      .replace(/[^A-Za-z0-9_]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return `DatabaseObjectAppObject_${identifier || 'unknown'}`;
+  };
+
   export const databaseObjectIcons = {
     tables: 'img table',
     collections: 'img collection',
@@ -820,7 +831,18 @@
   export async function openDatabaseObjectDetail(
     tabComponent,
     scriptTemplate,
-    { schemaName, pureName, conid, database, objectTypeField, defaultActionId, isRawMode, sql },
+    {
+      schemaName,
+      pureName,
+      conid,
+      database,
+      objectTypeField,
+      defaultActionId,
+      isRawMode,
+      sql,
+      objectId,
+      identityArguments,
+    },
     forceNewTab?,
     initialData?,
     icon?,
@@ -858,6 +880,8 @@
           defaultActionId,
           isRawMode,
           sql,
+          objectId,
+          identityArguments,
         },
       },
       initialData,
@@ -879,7 +903,7 @@
     data,
     { forceNewTab = false, tabPreviewMode = false, focusTab = false } = {}
   ) {
-    const { schemaName, pureName, conid, database, objectTypeField, sql } = data;
+    const { schemaName, pureName, conid, database, objectTypeField, sql, objectId, identityArguments } = data;
     const driver = findEngineDriver(data, getExtensions());
 
     const activeTab = getActiveTab();
@@ -926,6 +950,8 @@
         defaultActionId: prefferedAction.defaultActionId,
         isRawMode: prefferedAction?.isRawMode ?? false,
         sql,
+        objectId,
+        identityArguments,
       },
       forceNewTab,
       prefferedAction?.initialData,
@@ -1161,6 +1187,7 @@
   {...$$restProps}
   module={$$props.module}
   {data}
+  data-testid={getObjectTestId(data)}
   title={backupTitle ??
     (data.schemaName && !passProps?.hideSchemaName ? `${data.schemaName}.${data.pureName}` : data.pureName)}
   icon={backupParsed ? 'img table-backup' : databaseObjectIcons[data.objectTypeField]}
@@ -1175,6 +1202,11 @@
   extInfo={getExtInfo(data)}
   isChoosed={matchDatabaseObjectAppObject($selectedDatabaseObjectAppObject, data)}
   statusIconBefore={data.tablePermissionRole == 'read' ? 'icon lock' : null}
+  statusIcon={data.pending ? 'icon loading' : undefined}
+  statusTitle={data.pending
+    ? _t('dbObject.pendingStructureChange', { defaultMessage: 'Structure change is pending' })
+    : undefined}
+  statusTestId={data.pending ? 'DatabaseObjectAppObject_pendingStatus' : undefined}
   on:click={() => handleObjectClick(data, 'leftClick')}
   on:middleclick={() => handleObjectClick(data, 'middleClick')}
   on:dblclick={() => handleObjectClick(data, 'dblClick')}
@@ -1184,6 +1216,14 @@
   on:dragend
   on:drop
   on:mousedown={() => {
-    $selectedDatabaseObjectAppObject = _.pick(data, ['conid', 'database', 'objectTypeField', 'pureName', 'schemaName']);
+    $selectedDatabaseObjectAppObject = _.pick(data, [
+      'conid',
+      'database',
+      'objectTypeField',
+      'pureName',
+      'schemaName',
+      'objectId',
+      'identityArguments',
+    ]);
   }}
 />

@@ -2,6 +2,8 @@ module.exports = `
 SELECT 
     proc.specific_schema AS schema_name,
     proc.routine_name AS pure_name,
+    proc.specific_name AS routine_id,
+    proc.specific_name AS identity_arguments,
     proc.routine_type as routine_type,
     args.parameter_name AS parameter_name,
     args.parameter_mode,
@@ -16,16 +18,17 @@ LEFT JOIN
     AND proc.specific_name = args.specific_name
 WHERE 
     proc.specific_schema NOT IN ('pg_catalog', 'information_schema')
-    AND args.parameter_name IS NOT NULL
+    AND args.ordinal_position IS NOT NULL
     AND proc.routine_type IN ('PROCEDURE', 'FUNCTION')
     AND proc.specific_schema !~ '^_timescaledb_' 
     AND proc.specific_schema =SCHEMA_NAME_CONDITION
     AND (
-      (routine_type = 'PROCEDURE' AND ('procedures:' || proc.specific_schema || '.' ||  routine_name) =OBJECT_ID_CONDITION)
+      (routine_type = 'PROCEDURE' AND ('procedures:' || proc.specific_schema || '.' ||  routine_name || '(' || proc.specific_name || ')') =OBJECT_ID_CONDITION)
       OR
-      (routine_type = 'FUNCTION' AND ('functions:' || proc.specific_schema || '.' ||  routine_name) =OBJECT_ID_CONDITION)
+      (routine_type = 'FUNCTION' AND ('functions:' || proc.specific_schema || '.' ||  routine_name || '(' || proc.specific_name || ')') =OBJECT_ID_CONDITION)
     )
 ORDER BY 
     schema_name,
+    routine_id,
     args.ordinal_position;
 `;

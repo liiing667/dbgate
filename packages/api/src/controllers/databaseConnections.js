@@ -75,6 +75,128 @@ const logger = getLogger('databaseConnections');
 
 const lock = new AsyncLock();
 
+const STRUCTURE_OBJECT_FIELDS = [
+  'tables',
+  'collections',
+  'views',
+  'matviews',
+  'functions',
+  'procedures',
+  'triggers',
+  'schedulerEvents',
+];
+
+function clearPendingMarks(existing) {
+  for (const item of existing.pendingMarkedItems || []) {
+    delete item.pending;
+    delete item.pendingStructure;
+    delete item.isPending;
+    delete item.pendingState;
+    delete item.pendingAction;
+    delete item.pendingSince;
+  }
+  existing.pendingMarkedItems = [];
+  for (const added of existing.pendingAddedItems || []) {
+    const list = existing.structure?.[added.field];
+    if (!Array.isArray(list)) continue;
+    const index = list.indexOf(added.item);
+    if (index >= 0) list.splice(index, 1);
+  }
+  existing.pendingAddedItems = [];
+  if (existing.structure) {
+    existing.structure.pendingObjects = [];
+    existing.structure.pendingAll = false;
+    existing.structure.structurePending = false;
+  }
+}
+
+function applyPendingMarks(existing) {
+  const structure = existing.structure;
+  const pendingState = existing.pendingState;
+  if (!structure) return;
+
+  clearPendingMarks(existing);
+  if (!pendingState || (!pendingState.pendingAll && !pendingState.pendingObjects?.length)) {
+    return;
+  }
+
+  const marked = [];
+  existing.pendingAddedItems = [];
+  const mark = (item, entry) => {
+    if (!item) return;
+    item.pending = true;
+    item.pendingStructure = true;
+    item.isPending = true;
+    item.pendingState = 'pending';
+    item.pendingAction = entry?.action;
+    item.pendingSince = pendingState.since;
+    marked.push(item);
+  };
+
+  if (pendingState.pendingAll) {
+    for (const field of STRUCTURE_OBJECT_FIELDS) {
+      for (const item of structure[field] || []) {
+        mark(item, { objectTypeField: field, action: 'change' });
+      }
+    }
+  } else {
+    for (const entry of pendingState.pendingObjects || []) {
+      const field = entry.objectTypeField || 'tables';
+      if (!Array.isArray(structure[field])) continue;
+      const item = structure[field].find(x => x.objectId == entry.objectId);
+      if (item) {
+        mark(item, entry);
+      } else if (entry.action != 'remove') {
+        const placeholder = {
+          objectId: entry.objectId,
+          schemaName: entry.schemaName,
+          pureName: entry.pureName,
+        };
+        structure[field].push(placeholder);
+        existing.pendingAddedItems.push({ field, item: placeholder });
+        mark(placeholder, entry);
+      }
+    }
+  }
+
+  existing.pendingMarkedItems = marked;
+  structure.pendingObjects = pendingState.pendingObjects || [];
+  structure.pendingAll = !!pendingState.pendingAll;
+  structure.structurePending = true;
+}
+
+const PENDING_MARK_KEYS = ['pending', 'pendingStructure', 'isPending', 'pendingState', 'pendingAction', 'pendingSince'];
+
+function removePendingMarksFromStructure(structure) {
+  if (!structure) return structure;
+  for (const field of STRUCTURE_OBJECT_FIELDS) {
+    for (const item of structure[field] || []) {
+      for (const key of PENDING_MARK_KEYS) {
+        delete item?.[key];
+      }
+    }
+  }
+  delete structure.pendingObjects;
+  delete structure.pendingAll;
+  delete structure.structurePending;
+  return structure;
+}
+
+function cloneCleanStructureForProcess(structure) {
+  if (!structure) return null;
+  const clone = { ...structure };
+  for (const field of STRUCTURE_OBJECT_FIELDS) {
+    clone[field] = (structure[field] || []).map(item => {
+      const cleanItem = { ...item };
+      for (const key of PENDING_MARK_KEYS) {
+        delete cleanItem[key];
+      }
+      return cleanItem;
+    });
+  }
+  return removePendingMarksFromStructure(clone);
+}
+
 function getRestoreUploadPath(inputFile, inputUploadName) {
   if (
     !inputFile ||
@@ -118,7 +240,46 @@ module.exports = {
   handle_structure(conid, database, { structure }) {
     const existing = this.opened.find(x => x.conid == conid && x.database == database);
     if (!existing) return;
+    // The child owns the canonical clean snapshot. Presentation-only pending
+    // marks are applied by this controller after the message arrives.
+    removePendingMarksFromStructure(structure);
+    const previousStructure = existing.structure;
     existing.structure = structure;
+    if (existing.pendingState) {
+      // A structure message means that analysis for the affected objects has
+      // completed. Objects which actually changed are no longer pending; only
+      // objects which are still locked by an in-progress DDL remain pending.
+      const remainingPending = (existing.pendingState.pendingObjects || []).filter(entry => {
+        const field = entry.objectTypeField || 'tables';
+        const oldItem = (previousStructure?.[field] || []).find(x => x.objectId == entry.objectId);
+        const newItem = (structure?.[field] || []).find(x => x.objectId == entry.objectId);
+        if (entry.action == 'add' && !oldItem && newItem) return false;
+        if (entry.action == 'remove' && oldItem && !newItem) return false;
+        if (entry.action == 'change' && oldItem && newItem && oldItem.contentHash != newItem.contentHash) return false;
+        return true;
+      });
+      existing.pendingState = {
+        pendingObjects: remainingPending,
+        pendingAll: false,
+        since: existing.pendingState.since,
+      };
+    }
+    applyPendingMarks(existing);
+    socket.emitChanged('database-structure-changed', { conid, database });
+  },
+  handle_structurePending(conid, database, { pendingObjects, pendingAll }) {
+    const existing = this.opened.find(x => x.conid == conid && x.database == database);
+    if (!existing) return;
+    if (!pendingAll && !pendingObjects?.length) {
+      existing.pendingState = null;
+    } else {
+      existing.pendingState = {
+        pendingObjects: pendingObjects || [],
+        pendingAll: !!pendingAll,
+        since: existing.pendingState?.since || new Date().getTime(),
+      };
+    }
+    applyPendingMarks(existing);
     socket.emitChanged('database-structure-changed', { conid, database });
   },
   handle_structureTime(conid, database, { analysedTime }) {
@@ -266,8 +427,10 @@ module.exports = {
         serverVersion: lastClosed ? lastClosed.serverVersion : null,
         connection,
         status: { name: initialStatusName },
+        pendingState: lastClosed ? { pendingObjects: [], pendingAll: true, since: new Date().getTime() } : null,
       };
       this.opened.push(newOpened);
+      applyPendingMarks(newOpened);
       subprocess.on('message', message => {
         // @ts-ignore
         const { msgtype } = message;
@@ -294,7 +457,7 @@ module.exports = {
       const connectMessage = serializeJsTypesForJsonStringify({
         msgtype: 'connect',
         connection: { ...connection, database },
-        structure: lastClosed ? lastClosed.structure : null,
+        structure: lastClosed ? cloneCleanStructureForProcess(lastClosed.structure) : null,
         globalSettings,
       });
       subprocess.send(connectMessage);
@@ -752,9 +915,13 @@ module.exports = {
   refresh_meta: true,
   async refresh({ conid, database, keepOpen }, req) {
     await testConnectionPermission(conid, req);
+    const existingBeforeRefresh = this.opened.find(x => x.conid == conid && x.database == database);
     if (!keepOpen) this.close(conid, database);
 
-    await this.ensureOpened(conid, database);
+    const opened = await this.ensureOpened(conid, database);
+    if (keepOpen && existingBeforeRefresh == opened && opened.status?.name == 'ok') {
+      opened.subprocess.send({ msgtype: 'syncModel', isFullRefresh: false });
+    }
     return { status: 'ok' };
   },
 
@@ -1043,7 +1210,8 @@ module.exports = {
 
     // with the request, structure leaves out the tables the caller may not see (Team Premium);
     // a model is an archive folder, not a database with permissions
-    const loadStructure = (conid, database) => this.structure({ conid, database }, conid == '__model' ? undefined : req);
+    const loadStructure = (conid, database) =>
+      this.structure({ conid, database }, conid == '__model' ? undefined : req);
     const sourceDb = generateDbPairingId(extendDatabaseInfo(await loadStructure(sourceConid, sourceDatabase)));
     const targetDb = generateDbPairingId(extendDatabaseInfo(await loadStructure(targetConid, targetDatabase)));
     // const sourceConnection = await connections.getCore({conid:sourceConid})

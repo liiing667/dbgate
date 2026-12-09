@@ -13,7 +13,14 @@
     onClick: () => getCurrentEditor().find(),
   });
 
-  export const matchingProps = ['conid', 'database', 'schemaName', 'pureName', 'objectTypeField'];
+  export const matchingProps = [
+    'conid',
+    'database',
+    'schemaName',
+    'pureName',
+    'objectTypeField',
+    'objectId',
+  ];
 </script>
 
 <script lang="ts">
@@ -40,6 +47,8 @@
   export let conid;
   export let database;
   export let objectTypeField;
+  export let objectId = null;
+  export let identityArguments = null;
   export let tabPreviewMode;
 
   $: appObjectData = {
@@ -48,6 +57,8 @@
     conid,
     database,
     objectTypeField,
+    objectId,
+    identityArguments,
   };
 
   $: defaultScriptTemplate = getSupportedScriptTemplates(appObjectData.objectTypeField)?.[0]?.scriptTemplate;

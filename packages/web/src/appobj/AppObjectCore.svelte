@@ -21,6 +21,7 @@
   export let statusIcon = undefined;
   export let statusIconBefore = undefined;
   export let statusTitle = undefined;
+  export let statusTestId = undefined;
   export let statusTitleToCopy = undefined;
   export let extInfo = undefined;
   export let menu = undefined;
@@ -115,6 +116,7 @@
   bind:this={domDiv}
   {...divProps}
   data-testid={$$props['data-testid']}
+  data-pending={data?.pending ? 'true' : undefined}
 >
   {#if checkedObjectsStore}
     <CheckboxField
@@ -152,6 +154,7 @@
       <FontIcon
         icon={statusIcon}
         title={statusTitle}
+        data-testid={statusTestId}
         on:click={() => {
           if (statusTitleToCopy) {
             copyTextToClipboard(statusTitleToCopy);

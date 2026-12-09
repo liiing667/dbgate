@@ -41,11 +41,21 @@ let lastStatusString = null;
 let lastStatus = null;
 let analysedTime = 0;
 let serverVersion;
+let pendingObjects = [];
+let pendingLockObjects = [];
+let pendingAll = false;
+let pendingClearDeferred = false;
+let lastPendingMessageKey = '';
+let pendingRecheckTimer = null;
 
 let statusCounter = 0;
 function getStatusCounter() {
   statusCounter += 1;
   return statusCounter;
+}
+
+function yieldToEventLoop() {
+  return new Promise(resolve => setImmediate(resolve));
 }
 
 function getLogInfo() {
@@ -74,6 +84,19 @@ async function checkedAsyncCall(promise) {
 let loadingModel = false;
 let queuedSyncModelFullRefresh = null;
 
+function schedulePendingRecheck() {
+  if (pendingRecheckTimer) return;
+  if (!pendingLockObjects.length) return;
+  pendingRecheckTimer = setTimeout(() => {
+    pendingRecheckTimer = null;
+    if (loadingModel) {
+      schedulePendingRecheck();
+      return;
+    }
+    handleIncrementalRefresh(false, true);
+  }, 300);
+}
+
 function finishLoadingModel() {
   loadingModel = false;
   if (queuedSyncModelFullRefresh != null) {
@@ -93,17 +116,33 @@ async function handleFullRefresh() {
   loadingModel = true;
   const driver = requireEngineDriver(storedConnection);
   setStatusName('loadStructure');
-  analysedStructure = await checkedAsyncCall(driver.analyseFull(dbhan, serverVersion));
-  analysedTime = new Date().getTime();
+  dbhan.previousAnalysedStructure = analysedStructure;
+  try {
+    analysedStructure = await checkedAsyncCall(driver.analyseFull(dbhan, serverVersion));
+  } finally {
+    dbhan.previousAnalysedStructure = null;
+  }
+  const hasPendingAfterFull = pendingLockObjects.length > 0 || pendingAll;
+  if (!hasPendingAfterFull) {
+    analysedTime = new Date().getTime();
+  }
+  // Let an SQL console request which is already waiting in the message queue
+  // execute before the (potentially large) structure message is serialized.
+  await yieldToEventLoop();
   process.send({ msgtype: 'structure', structure: analysedStructure });
-  process.send({ msgtype: 'structureTime', analysedTime });
+  if (!hasPendingAfterFull) {
+    process.send({ msgtype: 'structureTime', analysedTime });
+  }
   setStatusName('ok');
 
+  pendingAll = false;
+  lastPendingMessageKey = '';
   finishLoadingModel();
+  schedulePendingRecheck();
   resolveAnalysedPromises();
 }
 
-async function handleIncrementalRefresh(forceSend) {
+async function handleIncrementalRefresh(forceSend, silent = false) {
   if (storedConnection.useSeparateSchemas && !isCompositeDbName(dbhan?.database)) {
     resolveAnalysedPromises();
     // skip loading DB structure
@@ -111,20 +150,35 @@ async function handleIncrementalRefresh(forceSend) {
   }
   loadingModel = true;
   const driver = requireEngineDriver(storedConnection);
-  setStatusName('checkStructure');
+  if (!silent) {
+    setStatusName('checkStructure');
+  }
   const newStructure = await checkedAsyncCall(driver.analyseIncremental(dbhan, analysedStructure, serverVersion));
-  analysedTime = new Date().getTime();
+  const hasPending = pendingLockObjects.length > 0 || pendingAll;
+  if (!hasPending) {
+    analysedTime = new Date().getTime();
+  }
   if (newStructure != null) {
     analysedStructure = newStructure;
   }
 
   if (forceSend || newStructure != null) {
+    await yieldToEventLoop();
     process.send({ msgtype: 'structure', structure: analysedStructure });
   }
 
-  process.send({ msgtype: 'structureTime', analysedTime });
+  if (pendingClearDeferred) {
+    process.send({ msgtype: 'structurePending', pendingObjects: [], pendingAll: false });
+    lastPendingMessageKey = JSON.stringify({ pendingAll: false, objects: [] });
+    pendingClearDeferred = false;
+  }
+
+  if (!hasPending) {
+    process.send({ msgtype: 'structureTime', analysedTime });
+  }
   setStatusName('ok');
   finishLoadingModel();
+  schedulePendingRecheck();
   resolveAnalysedPromises();
 }
 
@@ -175,7 +229,39 @@ async function handleConnect({ connection, structure, globalSettings }) {
     getLogInfo(),
     `DBGM-00038 Connected to database, separate schemas: ${storedConnection.useSeparateSchemas ? 'YES' : 'NO'}`
   );
-  dbhan.feedback = feedback => setStatus({ feedback });
+  dbhan.feedback = feedback => {
+    if (feedback && Object.prototype.hasOwnProperty.call(feedback, 'pendingObjects')) {
+      const newPendingObjects = feedback.pendingObjects || [];
+      const newPendingLocks = feedback.pendingLocks || [];
+      const newPendingAll = !!feedback.pendingAll;
+      if (!newPendingObjects.length && !newPendingAll && pendingObjects.length > 0) {
+        // The lock is gone, but the structure snapshot for the newly
+        // committed change is not available yet. Keep the old objects marked
+        // as pending until the new structure has been sent, so that old data
+        // is never presented as freshly analysed data.
+        pendingObjects = [];
+        pendingLockObjects = [];
+        pendingAll = false;
+        pendingClearDeferred = true;
+        return;
+      }
+      pendingObjects = newPendingObjects;
+      pendingLockObjects = newPendingLocks;
+      pendingAll = newPendingAll;
+      pendingClearDeferred = false;
+      const key = JSON.stringify({
+        pendingAll,
+        objects: pendingObjects.map(x => `${x.objectId}:${x.action || ''}`).sort((a, b) => a.localeCompare(b)),
+      });
+      if (key != lastPendingMessageKey) {
+        lastPendingMessageKey = key;
+        process.send({ msgtype: 'structurePending', pendingObjects, pendingAll });
+      }
+      schedulePendingRecheck();
+      return;
+    }
+    setStatus({ feedback });
+  };
   await checkedAsyncCall(readVersion());
   if (structure) {
     analysedStructure = structure;

@@ -342,7 +342,7 @@
     hideContent={differentFocusedDb}
     data-testid="SqlObjectList_container"
   >
-    {#if (isLoadingStructure && $objects) || !$objects}
+    {#if (isLoadingStructure && !($objects && $objects.length > 0)) || !$objects}
       <LoadingInfo
         message={$status?.feedback?.analysingMessage ||
           _t('sqlObject.loadingStructure', { defaultMessage: 'Loading database structure' })}

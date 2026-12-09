@@ -335,10 +335,60 @@ function formatSqlRestoreError(error) {
   return `DBGM-00441 ${details.join(' ')}`;
 }
 
+async function createIsolatedAnalysisHandle(pool) {
+  if (!pool?.connectOptions || pool.__analysisHandle || !pool.client) return null;
+
+  const client = new pg.Client(pool.connectOptions);
+  await client.connect();
+  return {
+    client,
+    database: pool.database,
+    conid: pool.conid,
+    typeIdToName: pool.typeIdToName || {},
+    feedback: pool.feedback,
+    previousAnalysedStructure: pool.previousAnalysedStructure,
+    __analysisHandle: true,
+  };
+}
+
+// Structure analysis must not block normal SQL console queries. A pg.Client
+// executes queued queries sequentially, so analysing the catalogue on the same
+// client would make an unrelated query wait for the whole structure refresh.
+// Use a dedicated, short-lived connection for analysis whenever the handle was
+// created by this driver and carries connection options.
+async function runWithIsolatedAnalysis(driver, pool, execute) {
+  let isolated = null;
+  try {
+    isolated = await createIsolatedAnalysisHandle(pool);
+  } catch (err) {
+    logger.warn(extractErrorLogData(err), 'DBGM-00000 Could not open isolated PostgreSQL analysis connection');
+  }
+
+  try {
+    return await execute(isolated || pool);
+  } finally {
+    if (isolated) {
+      await driver.close(isolated).catch(err => {
+        logger.warn(extractErrorLogData(err), 'DBGM-00000 Could not close isolated PostgreSQL analysis connection');
+      });
+    }
+  }
+}
+
 /** @type {import('dbgate-types').EngineDriver} */
 const drivers = driverBases.map(driverBase => ({
   ...driverBase,
   analyserClass: Analyser,
+
+  async analyseFull(pool, version) {
+    return runWithIsolatedAnalysis(this, pool, handle => driverBase.analyseFull.call(this, handle, version));
+  },
+
+  async analyseIncremental(pool, structure, version) {
+    return runWithIsolatedAnalysis(this, pool, handle =>
+      driverBase.analyseIncremental.call(this, handle, structure, version)
+    );
+  },
 
   async backupDatabase(connection, settings, runner) {
     if (!driverBase.supportsNodejsBackup) {
@@ -533,6 +583,7 @@ const drivers = driverBases.map(driverBase => ({
       client,
       database,
       conid,
+      connectOptions: options,
     };
 
     const datatypes = await this.query(
